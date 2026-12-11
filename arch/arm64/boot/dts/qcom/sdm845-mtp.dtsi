@@ -103,16 +103,6 @@
 			debounce-interval = <15>;
 			linux,can-disable;
 		};
-
-		cam_focus {
-			label = "cam_focus";
-			gpios = <&pm8998_gpios 8 GPIO_ACTIVE_LOW>;
-			linux,input-type = <1>;
-			linux,code = <0>;
-			gpio-key,wakeup;
-			debounce-interval = <15>;
-			linux,can-disable;
-		};
 	};
 
 	gpio_leds: gpio-leds {
@@ -150,6 +140,7 @@
 		status = "okay";
 
 		ayn,default-layout = "xbox";
+		qcom,gamepad-vadc = <&pm8998_vadc>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&quec_input_gpios_init>;
@@ -603,7 +594,7 @@
 		qcom,pre-div-channel-scaling = <0>;
 		qcom,calibration-type = "absolute";
 		qcom,scale-function = <0>;
-		qcom,hw-settle-time = <0>;
+		qcom,hw-settle-time = <1>;
 		qcom,fast-avg-setup = <0>;
 	};
 
@@ -614,7 +605,7 @@
 		qcom,pre-div-channel-scaling = <0>;
 		qcom,calibration-type = "absolute";
 		qcom,scale-function = <0>;
-		qcom,hw-settle-time = <0>;
+		qcom,hw-settle-time = <1>;
 		qcom,fast-avg-setup = <0>;
 	};
 
@@ -625,7 +616,7 @@
 		qcom,pre-div-channel-scaling = <0>;
 		qcom,calibration-type = "absolute";
 		qcom,scale-function = <0>;
-		qcom,hw-settle-time = <0>;
+		qcom,hw-settle-time = <1>;
 		qcom,fast-avg-setup = <0>;
 	};
 
@@ -636,7 +627,7 @@
 		qcom,pre-div-channel-scaling = <0>;
 		qcom,calibration-type = "absolute";
 		qcom,scale-function = <0>;
-		qcom,hw-settle-time = <0>;
+		qcom,hw-settle-time = <1>;
 		qcom,fast-avg-setup = <0>;
 	};
 
@@ -647,7 +638,7 @@
 		qcom,pre-div-channel-scaling = <0>;
 		qcom,calibration-type = "absolute";
 		qcom,scale-function = <0>;
-		qcom,hw-settle-time = <0>;
+		qcom,hw-settle-time = <1>;
 		qcom,fast-avg-setup = <0>;
 	};
 
@@ -658,7 +649,7 @@
 		qcom,pre-div-channel-scaling = <1>;
 		qcom,calibration-type = "absolute";
 		qcom,scale-function = <0>;
-		qcom,hw-settle-time = <0>;
+		qcom,hw-settle-time = <1>;
 		qcom,fast-avg-setup = <0>;
 	};
 

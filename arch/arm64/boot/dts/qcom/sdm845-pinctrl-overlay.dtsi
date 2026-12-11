@@ -65,10 +65,18 @@
 &pm8998_gpios {
 	pinctrl-names = "default";
 	pinctrl-0 = <&gpio8_adc0_default
+				&gpio9_12_adc0_default
 				&gpio21_adc1_default>;
 	gpio8_adc0 {
 		gpio8_adc0_default: gpio8_adc0_default {
 			pins = "gpio8";
+			bias-high-impedance;
+		};
+	};
+
+	gpio9_12_adc0 {
+		gpio9_12_adc0_default: gpio9_12_adc0_default {
+			pins = "gpio9", "gpio10", "gpio11", "gpio12";
 			bias-high-impedance;
 		};
 	};
