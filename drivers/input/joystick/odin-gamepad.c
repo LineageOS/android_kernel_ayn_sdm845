@@ -70,6 +70,13 @@
 /* Fixed point unit for normalized stick positions */
 #define ODIN_ONE		4096
 
+/* Radial deadzone and outer saturation, percent of the stick travel */
+#define ODIN_DEADZONE_PCT	8
+#define ODIN_OUTER_PCT		95
+
+/* min:max:center:deadzone of four stick axes and two triggers */
+#define ODIN_CALIB_FIELDS	20
+
 /* Trigger defaults: full press drops the voltage to below this fraction */
 #define ODIN_TRIG_FULL_PCT	30
 #define ODIN_TRIG_PRESS_PCT	30
@@ -154,36 +161,42 @@ static const struct {
 	[ODIN_BTN_M1]		= { "rear-r-btn",	0 },
 };
 
-/* moorechip "ignore" bits for the triggers */
+/* moorechip "ignore" bits */
 #define ODIN_IGN_L2		BIT(16)
 #define ODIN_IGN_R2		BIT(17)
+#define ODIN_IGN_LEFT_STICK	BIT(18)
+#define ODIN_IGN_RIGHT_STICK	BIT(19)
 
 struct odin_btn {
 	struct gpio_desc *desc;
 	bool pressed;
 	bool last;
+	u32 code;		/* reported while pressed, released with it */
+};
+
+/* Finds the voltage of an axis left at rest */
+struct odin_rest {
+	bool found;
+	int value;
+	s64 sum;
+	int min, max, count;
 };
 
 /* Stick axis in µV; sign orients it so that right and down are positive */
 struct odin_stick_axis {
 	int sign;		/* +1 or -1, from the wiring */
-	int center;		/* rest voltage */
+	struct odin_rest center;
 	int span_pos;		/* travel to the right / down */
 	int span_neg;		/* travel to the left / up */
 	bool calibrated;
-	bool centered;
-	s64 center_sum;
-	int center_min, center_max, center_count;
 };
 
 struct odin_trigger {
-	int rest;		/* voltage released */
+	struct odin_rest rest;	/* voltage released */
 	int full;		/* voltage fully pressed */
 	bool calibrated;
-	bool centered;
-	s64 rest_sum;
-	int rest_count;
-	bool pressed;		/* digital state */
+	bool pressed;		/* digital state of the trigger */
+	int btn_held;		/* rear buttons mapped to it */
 };
 
 struct odin_gamepad {
@@ -223,7 +236,7 @@ struct odin_gamepad {
 	u32 read_errors;
 
 	/* Calibration as written, for reading back */
-	int calib[20];
+	int calib[ODIN_CALIB_FIELDS];
 
 	struct class *class;
 	struct device *cdev;
@@ -231,12 +244,18 @@ struct odin_gamepad {
 
 static atomic_t odin_screen_on = ATOMIC_INIT(1);
 static DECLARE_WAIT_QUEUE_HEAD(odin_wq);
+static struct odin_gamepad *odin_instance;
 
 /* The DSI panel driver calls these on unblank / blank */
 int ayn_panel_power_on(void)
 {
+	struct odin_gamepad *odin = READ_ONCE(odin_instance);
+
 	atomic_set(&odin_screen_on, 1);
 	wake_up(&odin_wq);
+	/* Leave the slow screen off polling at once */
+	if (odin)
+		mod_delayed_work(system_highpri_wq, &odin->btn_work, 0);
 	return 0;
 }
 EXPORT_SYMBOL(ayn_panel_power_on);
@@ -364,10 +383,30 @@ static int odin_input_register(struct odin_gamepad *odin)
 	return 0;
 }
 
+/* Held buttons are reported again to the new device by the next poll */
 static int odin_input_recreate(struct odin_gamepad *odin)
 {
+	int i;
+
 	odin_input_unregister(odin);
+	for (i = 0; i < ODIN_BTN_COUNT; i++) {
+		odin->btns[i].pressed = false;
+		odin->btns[i].code = 0;
+	}
+	for (i = 0; i < 2; i++) {
+		odin->trig[i].pressed = false;
+		odin->trig[i].btn_held = 0;
+	}
 	return odin_input_register(odin);
+}
+
+/* BTN_TL2 / BTN_TR2 come from the trigger and from rear buttons mapped to it */
+static void odin_report_trig_key(struct odin_gamepad *odin, int idx)
+{
+	struct odin_trigger *t = &odin->trig[idx];
+
+	input_report_key(odin->input, idx ? BTN_TR2 : BTN_TL2,
+			 t->pressed || t->btn_held);
 }
 
 /* Buttons */
@@ -406,11 +445,25 @@ static void odin_btn_work(struct work_struct *work)
 			else
 				odin->keys &= ~odin_btn_defs[i].mask_bit;
 		}
-		code = odin_btn_code(odin, i);
-		if (code && odin->input) {
+
+		/* A remap while held must not leave the old key pressed */
+		if (pressed)
+			b->code = odin_btn_code(odin, i);
+		code = b->code;
+		if (!pressed)
+			b->code = 0;
+		if (!code || !odin->input)
+			continue;
+
+		if (code == BTN_TL2 || code == BTN_TR2) {
+			int idx = code == BTN_TR2;
+
+			odin->trig[idx].btn_held += pressed ? 1 : -1;
+			odin_report_trig_key(odin, idx);
+		} else {
 			input_report_key(odin->input, code, pressed);
-			any = true;
 		}
+		any = true;
 	}
 	if (any)
 		input_sync(odin->input);
@@ -446,33 +499,46 @@ static int odin_uv_to_raw(const struct odin_stick_axis *ax, int uv)
 	return ax->sign * (ODIN_RAW_REF_UV - uv) / ODIN_RAW_UNIT_UV;
 }
 
-static void odin_find_center(struct odin_stick_axis *ax, int uv)
+static void odin_rest_reset(struct odin_rest *r)
 {
-	if (ax->centered)
-		return;
+	r->found = false;
+	r->count = 0;
+}
 
-	if (!ax->center_count) {
-		ax->center_min = ax->center_max = uv;
-		ax->center_sum = 0;
+static void odin_rest_set(struct odin_rest *r, int uv)
+{
+	r->value = uv;
+	r->found = true;
+}
+
+/* Returns true once the axis was steady for ODIN_CENTER_SAMPLES samples */
+static bool odin_rest_find(struct odin_rest *r, int uv)
+{
+	if (r->found)
+		return true;
+
+	if (!r->count) {
+		r->min = r->max = uv;
+		r->sum = 0;
 	}
-	ax->center_sum += uv;
-	ax->center_min = min(ax->center_min, uv);
-	ax->center_max = max(ax->center_max, uv);
+	r->sum += uv;
+	r->min = min(r->min, uv);
+	r->max = max(r->max, uv);
 
-	if (++ax->center_count < ODIN_CENTER_SAMPLES)
-		return;
+	if (++r->count < ODIN_CENTER_SAMPLES)
+		return false;
 
-	if (ax->center_max - ax->center_min <= ODIN_CENTER_MAX_SPREAD) {
-		ax->center = div_s64(ax->center_sum, ax->center_count);
-		ax->centered = true;
-	}
-	ax->center_count = 0;
+	r->count = 0;
+	if (r->max - r->min > ODIN_CENTER_MAX_SPREAD)
+		return false;
+	odin_rest_set(r, div_s64(r->sum, ODIN_CENTER_SAMPLES));
+	return true;
 }
 
 /* Position in ODIN_ONE units, right / down positive, unclamped */
 static int odin_axis_pos(const struct odin_stick_axis *ax, int uv)
 {
-	int d = ax->sign * (uv - ax->center);
+	int d = ax->sign * (uv - ax->center.value);
 	int span = d >= 0 ? ax->span_pos : ax->span_neg;
 
 	if (span <= 0)
@@ -514,24 +580,26 @@ static int odin_trigger_output(struct odin_trigger *t, int uv)
 {
 	int travel, pos;
 
-	if (!t->centered) {
-		t->rest_sum += uv;
-		if (++t->rest_count < ODIN_CENTER_SAMPLES)
-			return 0;
-		t->rest = div_s64(t->rest_sum, t->rest_count);
-		if (!t->calibrated)
-			t->full = t->rest * ODIN_TRIG_FULL_PCT / 100;
-		t->centered = true;
+	if (!t->calibrated) {
+		/*
+		 * The voltage only drops when pressed, so a trigger held
+		 * while the rest was measured shows up as a rise later.
+		 */
+		if (t->rest.found && uv > t->rest.value + ODIN_CENTER_MAX_SPREAD)
+			odin_rest_reset(&t->rest);
+		if (!t->rest.found) {
+			if (!odin_rest_find(&t->rest, uv))
+				return 0;
+			t->full = t->rest.value * ODIN_TRIG_FULL_PCT / 100;
+		}
+		/* It may press deeper than assumed */
+		t->full = min(t->full, uv);
 	}
 
-	/* An uncalibrated trigger may press deeper than assumed */
-	if (!t->calibrated && uv < t->full)
-		t->full = uv;
-
-	travel = t->rest - t->full;
+	travel = t->rest.value - t->full;
 	if (travel <= 0)
 		return 0;
-	pos = (t->rest - uv) * (s64)ODIN_TRIG_MAX / travel;
+	pos = (t->rest.value - uv) * (s64)ODIN_TRIG_MAX / travel;
 	/* the first 5% of travel is slack */
 	pos = (pos - ODIN_TRIG_MAX / 20) * 20 / 19;
 	return clamp(pos, 0, ODIN_TRIG_MAX);
@@ -542,7 +610,7 @@ static void odin_report_trigger(struct odin_gamepad *odin, int idx, int out)
 	struct odin_trigger *t = &odin->trig[idx];
 	u32 ignore = idx ? ODIN_IGN_R2 : ODIN_IGN_L2;
 
-	if (odin->ignore_mask & ignore)
+	if (READ_ONCE(odin->ignore_mask) & ignore)
 		out = 0;
 
 	if (odin_trig_analog(odin))
@@ -554,7 +622,7 @@ static void odin_report_trigger(struct odin_gamepad *odin, int idx, int out)
 		else if (t->pressed &&
 			 out <= ODIN_TRIG_MAX * ODIN_TRIG_RELEASE_PCT / 100)
 			t->pressed = false;
-		input_report_key(odin->input, idx ? BTN_TR2 : BTN_TL2, t->pressed);
+		odin_report_trig_key(odin, idx);
 	}
 }
 
@@ -562,13 +630,15 @@ static void odin_report_trigger(struct odin_gamepad *odin, int idx, int out)
 
 static void odin_process(struct odin_gamepad *odin)
 {
+	u32 ignore = READ_ONCE(odin->ignore_mask);
 	int pos[ODIN_STICK_AXES];
 	int i, lx, ly;
 
 	for (i = 0; i < ODIN_STICK_AXES; i++) {
-		odin_find_center(&odin->axis[i], odin->uv[i]);
-		pos[i] = odin->axis[i].centered ?
-			 odin_axis_pos(&odin->axis[i], odin->uv[i]) : 0;
+		struct odin_stick_axis *ax = &odin->axis[i];
+
+		pos[i] = odin_rest_find(&ax->center, odin->uv[i]) ?
+			 odin_axis_pos(ax, odin->uv[i]) : 0;
 	}
 
 	lx = ODIN_LX;
@@ -582,6 +652,11 @@ static void odin_process(struct odin_gamepad *odin)
 			  &odin->out[ODIN_RX], &odin->out[ODIN_RY]);
 	odin->out[ODIN_L2] = odin_trigger_output(&odin->trig[0], odin->uv[ODIN_L2]);
 	odin->out[ODIN_R2] = odin_trigger_output(&odin->trig[1], odin->uv[ODIN_R2]);
+
+	if (ignore & ODIN_IGN_LEFT_STICK)
+		odin->out[ODIN_LX] = odin->out[ODIN_LY] = 0;
+	if (ignore & ODIN_IGN_RIGHT_STICK)
+		odin->out[ODIN_RX] = odin->out[ODIN_RY] = 0;
 
 	if (!odin->input)
 		return;
@@ -615,7 +690,7 @@ static int odin_adc_thread(void *arg)
 		s64 took;
 
 		if (!odin_sampling_allowed(odin)) {
-			/* Re-measure the rest position once sampling resumes */
+			/* Let the VADC settle again once sampling resumes */
 			odin->warmup = 0;
 			wait_event_interruptible_timeout(odin_wq,
 				odin_sampling_allowed(odin) || kthread_should_stop(),
@@ -677,8 +752,7 @@ static int odin_adc_thread(void *arg)
 static void odin_reset_stick(struct odin_stick_axis *ax)
 {
 	ax->calibrated = false;
-	ax->centered = false;
-	ax->center_count = 0;
+	odin_rest_reset(&ax->center);
 	ax->span_pos = ODIN_DEFAULT_SPAN_UV;
 	ax->span_neg = ODIN_DEFAULT_SPAN_UV;
 }
@@ -686,9 +760,7 @@ static void odin_reset_stick(struct odin_stick_axis *ax)
 static void odin_reset_trigger(struct odin_trigger *t)
 {
 	t->calibrated = false;
-	t->centered = false;
-	t->rest_sum = 0;
-	t->rest_count = 0;
+	odin_rest_reset(&t->rest);
 }
 
 /* min:max:center:deadzone of one axis, in raw units */
@@ -704,12 +776,11 @@ static void odin_apply_axis_calib(struct odin_stick_axis *ax, const int *v,
 	if (lo >= center || hi <= center)
 		return;
 
-	ax->center = odin_raw_to_uv(ax, center);
+	odin_rest_set(&ax->center, odin_raw_to_uv(ax, center));
 	/* raw goes down to the right / down */
 	ax->span_pos = (center - lo) * ODIN_RAW_UNIT_UV;
 	ax->span_neg = (hi - center) * ODIN_RAW_UNIT_UV;
 	ax->calibrated = true;
-	ax->centered = true;
 
 	if (dz > 0) {
 		int pct = dz * 100 / max(min(center - lo, hi - center), 1);
@@ -723,14 +794,14 @@ static ssize_t calibration_store(struct device *dev,
 				 const char *buf, size_t count)
 {
 	struct odin_gamepad *odin = dev_get_drvdata(dev);
-	int vals[20], dz = 0, i;
+	int vals[ODIN_CALIB_FIELDS], dz = 0, i;
 	char *copy, *next, *tok;
 
 	copy = kstrdup(buf, GFP_KERNEL);
 	if (!copy)
 		return -ENOMEM;
 	next = strim(copy);
-	for (i = 0; i < 20; i++) {
+	for (i = 0; i < ODIN_CALIB_FIELDS; i++) {
 		tok = strsep(&next, ":");
 		if (!tok || kstrtoint(tok, 10, &vals[i])) {
 			kfree(copy);
@@ -743,7 +814,7 @@ static ssize_t calibration_store(struct device *dev,
 	memcpy(odin->calib, vals, sizeof(vals));
 	for (i = 0; i < ODIN_STICK_AXES; i++)
 		odin_apply_axis_calib(&odin->axis[i], &vals[i * 4], &dz);
-	odin->deadzone_pct = dz ?: 8;
+	odin->deadzone_pct = dz ?: ODIN_DEADZONE_PCT;
 	mutex_unlock(&odin->lock);
 	return count;
 }
@@ -756,7 +827,7 @@ static ssize_t calibration_show(struct device *dev,
 	int i;
 
 	mutex_lock(&odin->lock);
-	for (i = 0; i < 20; i++)
+	for (i = 0; i < ODIN_CALIB_FIELDS; i++)
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret, i ? ":%d" : "%d",
 				 odin->calib[i]);
 	mutex_unlock(&odin->lock);
@@ -799,16 +870,16 @@ static ssize_t stickdbg_show(struct device *dev, struct device_attribute *attr,
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
 				 "%s uv=%d c=%d +%d -%d out=%d%s\n",
 				 odin_axis_names[order[i]], odin->uv[order[i]],
-				 ax->center, ax->span_pos, ax->span_neg,
+				 ax->center.value, ax->span_pos, ax->span_neg,
 				 odin->out[order[i]],
-				 ax->centered ? (ax->calibrated ? "" : " (auto)") :
-						" (uncentered)");
+				 ax->center.found ?
+				 (ax->calibrated ? "" : " (auto)") : " (uncentered)");
 	}
 	for (i = 0; i < 2; i++)
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
 				 "%s uv=%d rest=%d full=%d out=%d%s\n",
 				 odin_axis_names[ODIN_L2 + i], odin->uv[ODIN_L2 + i],
-				 odin->trig[i].rest, odin->trig[i].full,
+				 odin->trig[i].rest.value, odin->trig[i].full,
 				 odin->out[ODIN_L2 + i],
 				 odin->trig[i].calibrated ? "" : " (auto)");
 	mutex_unlock(&odin->lock);
@@ -842,10 +913,9 @@ static ssize_t trigger_calibration_store(struct device *dev,
 		struct odin_trigger *t = &odin->trig[i];
 
 		if (v[i * 2] > v[i * 2 + 1] && v[i * 2 + 1] >= 0) {
-			t->rest = v[i * 2];
+			odin_rest_set(&t->rest, v[i * 2]);
 			t->full = v[i * 2 + 1];
 			t->calibrated = true;
-			t->centered = true;
 		} else {
 			odin_reset_trigger(t);
 		}
@@ -859,8 +929,9 @@ static ssize_t trigger_calibration_show(struct device *dev,
 {
 	struct odin_gamepad *odin = dev_get_drvdata(dev);
 
-	return scnprintf(buf, PAGE_SIZE, "%d:%d:%d:%d", odin->trig[0].rest,
-			 odin->trig[0].full, odin->trig[1].rest, odin->trig[1].full);
+	return scnprintf(buf, PAGE_SIZE, "%d:%d:%d:%d", odin->trig[0].rest.value,
+			 odin->trig[0].full, odin->trig[1].rest.value,
+			 odin->trig[1].full);
 }
 static DEVICE_ATTR_RW(trigger_calibration);
 
@@ -1201,7 +1272,7 @@ static void odin_parse_dt(struct odin_gamepad *odin)
 
 static void odin_init_calibration(struct odin_gamepad *odin)
 {
-	static const int identity[20] = {
+	static const int identity[ODIN_CALIB_FIELDS] = {
 		-ODIN_RAW_IDENTITY, ODIN_RAW_IDENTITY, 0, 30,
 		-ODIN_RAW_IDENTITY, ODIN_RAW_IDENTITY, 0, 30,
 		-ODIN_RAW_IDENTITY, ODIN_RAW_IDENTITY, 0, 30,
@@ -1210,8 +1281,8 @@ static void odin_init_calibration(struct odin_gamepad *odin)
 	};
 
 	memcpy(odin->calib, identity, sizeof(identity));
-	odin->deadzone_pct = 8;
-	odin->outer_pct = 95;
+	odin->deadzone_pct = ODIN_DEADZONE_PCT;
+	odin->outer_pct = ODIN_OUTER_PCT;
 }
 
 static int odin_gamepad_probe(struct platform_device *pdev)
@@ -1269,6 +1340,7 @@ static int odin_gamepad_probe(struct platform_device *pdev)
 	}
 
 	queue_delayed_work(system_highpri_wq, &odin->btn_work, 0);
+	WRITE_ONCE(odin_instance, odin);
 
 	dev_info(dev, "ready, layout %s\n", odin->layout_xbox ? "xbox" : "nintendo");
 	return 0;
@@ -1287,6 +1359,7 @@ static int odin_gamepad_remove(struct platform_device *pdev)
 {
 	struct odin_gamepad *odin = platform_get_drvdata(pdev);
 
+	WRITE_ONCE(odin_instance, NULL);
 	kthread_stop(odin->adc_task);
 	device_destroy(odin->class, 0);
 	class_destroy(odin->class);
