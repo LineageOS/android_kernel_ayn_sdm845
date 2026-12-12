@@ -34,6 +34,14 @@
 #define USB_VENDOR_ID_NINTENDO			0x057e
 #define USB_DEVICE_ID_NINTENDO_PROCON		0x2009
 
+/* Newer than this kernel, AynParts maps rear buttons to them */
+#ifndef KEY_ASSISTANT
+#define KEY_ASSISTANT		0x247
+#endif
+#ifndef KEY_DO_NOT_DISTURB
+#define KEY_DO_NOT_DISTURB	0x24f
+#endif
+
 #define ODIN_STICK_MAX		32767
 #define ODIN_STICK_FUZZ		16
 #define ODIN_TRIG_MAX		1023
@@ -70,18 +78,28 @@
 /* Fixed point unit for normalized stick positions */
 #define ODIN_ONE		4096
 
-/* Radial deadzone and outer saturation, percent of the stick travel */
+/*
+ * Radial deadzone and outer saturation, percent of the stick travel. The
+ * calibration preview of AynParts saturates over the outer 10% as well.
+ */
 #define ODIN_DEADZONE_PCT	8
-#define ODIN_OUTER_PCT		95
+#define ODIN_OUTER_PCT		90
 
 /* min:max:center:deadzone of four stick axes and two triggers */
 #define ODIN_CALIB_FIELDS	20
 
 /* Trigger defaults: full press drops the voltage to below this fraction */
 #define ODIN_TRIG_FULL_PCT	30
-#define ODIN_TRIG_PRESS_PCT	30
-#define ODIN_TRIG_RELEASE_PCT	20
-#define ODIN_TRIG_RAW_MAX	1550
+/*
+ * The trigger calibration of AynParts works in mV, which drop when pressed,
+ * and writes 0:1900 before the user calibrated anything.
+ */
+#define ODIN_TRIG_RAW_UNIT_UV	1000
+#define ODIN_TRIG_RAW_IDENTITY	1900
+/* Digital trigger threshold out of 255, released 10% of the travel lower */
+#define ODIN_TRIG_THRESHOLD	127
+#define ODIN_TRIG_THRESHOLD_MAX	255
+#define ODIN_TRIG_HYSTERESIS	(ODIN_TRIG_MAX / 10)
 
 enum odin_axis {
 	ODIN_LX,
@@ -218,6 +236,7 @@ struct odin_gamepad {
 
 	bool layout_xbox;
 	enum odin_trigger_mode trigger_mode;
+	int trig_threshold;
 	bool recovery_mode;
 	u32 ignore_mask;
 	u32 m0_code;
@@ -271,8 +290,6 @@ EXPORT_SYMBOL(ayn_panel_power_off);
 
 static u32 odin_layout_code(struct odin_gamepad *odin, u32 code)
 {
-	if (code == KEY_HOME)
-		return odin->layout_xbox ? BTN_MODE : KEY_HOME;
 	if (code == BTN_SOUTH)
 		return odin->layout_xbox ? BTN_EAST : BTN_SOUTH;
 	if (code == BTN_EAST)
@@ -333,7 +350,13 @@ static int odin_input_register(struct odin_gamepad *odin)
 	static const u32 keys[] = {
 		BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT,
 		BTN_NORTH, BTN_WEST, BTN_EAST, BTN_SOUTH, BTN_TL, BTN_TR,
-		BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR, KEY_BACK,
+		BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR, KEY_HOME,
+		KEY_BACK,
+		/* Rear button functions */
+		BTN_TL2, BTN_TR2, BTN_C, BTN_Z, BTN_MODE, KEY_ASSISTANT,
+		KEY_APPSELECT, KEY_DO_NOT_DISTURB, KEY_BRIGHTNESSDOWN,
+		KEY_BRIGHTNESSUP, KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_SYSRQ,
+		KEY_POWER,
 	};
 	struct input_dev *in;
 	int i, ret;
@@ -356,10 +379,6 @@ static int odin_input_register(struct odin_gamepad *odin)
 
 	for (i = 0; i < ARRAY_SIZE(keys); i++)
 		input_set_capability(in, EV_KEY, keys[i]);
-	input_set_capability(in, EV_KEY, odin->layout_xbox ? BTN_MODE : KEY_HOME);
-	/* Rear buttons may be mapped to the triggers */
-	input_set_capability(in, EV_KEY, BTN_TL2);
-	input_set_capability(in, EV_KEY, BTN_TR2);
 
 	input_set_abs_params(in, ABS_X, -ODIN_STICK_MAX, ODIN_STICK_MAX,
 			     ODIN_STICK_FUZZ, 0);
@@ -411,6 +430,15 @@ static void odin_report_trig_key(struct odin_gamepad *odin, int idx)
 
 /* Buttons */
 
+static bool odin_btn_ignored(struct odin_gamepad *odin, int role)
+{
+	u32 ignore = READ_ONCE(odin->ignore_mask);
+	u16 bit = odin_btn_defs[role].mask_bit;
+
+	/* The rear buttons have no bit and go with all the others */
+	return bit ? ignore & bit : (ignore & 0xffff) == 0xffff;
+}
+
 static void odin_btn_work(struct work_struct *work)
 {
 	struct odin_gamepad *odin =
@@ -448,7 +476,8 @@ static void odin_btn_work(struct work_struct *work)
 
 		/* A remap while held must not leave the old key pressed */
 		if (pressed)
-			b->code = odin_btn_code(odin, i);
+			b->code = odin_btn_ignored(odin, i) ?
+				  0 : odin_btn_code(odin, i);
 		code = b->code;
 		if (!pressed)
 			b->code = 0;
@@ -617,10 +646,13 @@ static void odin_report_trigger(struct odin_gamepad *odin, int idx, int out)
 		input_report_abs(odin->input, idx ? ABS_RZ : ABS_Z, out);
 
 	if (odin_trig_digital(odin)) {
-		if (!t->pressed && out >= ODIN_TRIG_MAX * ODIN_TRIG_PRESS_PCT / 100)
+		int press = odin->trig_threshold * ODIN_TRIG_MAX /
+			    ODIN_TRIG_THRESHOLD_MAX;
+
+		if (!t->pressed && out >= max(press, 1))
 			t->pressed = true;
 		else if (t->pressed &&
-			 out <= ODIN_TRIG_MAX * ODIN_TRIG_RELEASE_PCT / 100)
+			 out <= max(press - ODIN_TRIG_HYSTERESIS, 0))
 			t->pressed = false;
 		odin_report_trig_key(odin, idx);
 	}
@@ -770,7 +802,9 @@ static void odin_apply_axis_calib(struct odin_stick_axis *ax, const int *v,
 	int lo = v[0], hi = v[1], center = v[2], dz = v[3];
 
 	if (lo == -ODIN_RAW_IDENTITY && hi == ODIN_RAW_IDENTITY && !center) {
-		odin_reset_stick(ax);
+		/* Keep a rest position that was already found */
+		if (ax->calibrated)
+			odin_reset_stick(ax);
 		return;
 	}
 	if (lo >= center || hi <= center)
@@ -787,6 +821,23 @@ static void odin_apply_axis_calib(struct odin_stick_axis *ax, const int *v,
 
 		*deadzone_pct = max(*deadzone_pct, clamp(pct, 2, 30));
 	}
+}
+
+/* min:max of one trigger in mV, max is released */
+static void odin_apply_trigger_calib(struct odin_trigger *t, const int *v)
+{
+	int lo = v[0], hi = v[1];
+
+	if (lo < 0 || lo >= hi ||
+	    (!lo && hi == ODIN_TRIG_RAW_IDENTITY)) {
+		if (t->calibrated)
+			odin_reset_trigger(t);
+		return;
+	}
+
+	odin_rest_set(&t->rest, hi * ODIN_TRIG_RAW_UNIT_UV);
+	t->full = lo * ODIN_TRIG_RAW_UNIT_UV;
+	t->calibrated = true;
 }
 
 static ssize_t calibration_store(struct device *dev,
@@ -815,6 +866,9 @@ static ssize_t calibration_store(struct device *dev,
 	for (i = 0; i < ODIN_STICK_AXES; i++)
 		odin_apply_axis_calib(&odin->axis[i], &vals[i * 4], &dz);
 	odin->deadzone_pct = dz ?: ODIN_DEADZONE_PCT;
+	for (i = 0; i < 2; i++)
+		odin_apply_trigger_calib(&odin->trig[i],
+					 &vals[ODIN_STICK_AXES * 4 + i * 2]);
 	mutex_unlock(&odin->lock);
 	return count;
 }
@@ -835,7 +889,7 @@ static ssize_t calibration_show(struct device *dev,
 }
 static DEVICE_ATTR_RW(calibration);
 
-/* Uncalibrated position for calibration: keys:lx:ly:rx:ry:l2:r2 */
+/* Uncalibrated position for calibration: keys:lx:ly:rx:ry:l2:r2, l2/r2 in mV */
 static ssize_t raw_show(struct device *dev, struct device_attribute *attr,
 			char *buf)
 {
@@ -848,8 +902,8 @@ static ssize_t raw_show(struct device *dev, struct device_attribute *attr,
 		raw[i] = odin_uv_to_raw(&odin->axis[i], odin->uv[i]);
 	ret = scnprintf(buf, PAGE_SIZE, "%04x:%d:%d:%d:%d:%d:%d", odin->keys,
 			raw[ODIN_LX], raw[ODIN_LY], raw[ODIN_RX], raw[ODIN_RY],
-			odin->out[ODIN_L2] * ODIN_TRIG_RAW_MAX / ODIN_TRIG_MAX,
-			odin->out[ODIN_R2] * ODIN_TRIG_RAW_MAX / ODIN_TRIG_MAX);
+			odin->uv[ODIN_L2] / ODIN_TRIG_RAW_UNIT_UV,
+			odin->uv[ODIN_R2] / ODIN_TRIG_RAW_UNIT_UV);
 	mutex_unlock(&odin->lock);
 	return ret;
 }
@@ -897,43 +951,40 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(stats);
 
-/* l2_rest:l2_full:r2_rest:r2_full in µV, or 0:0:0:0 for automatic */
-static ssize_t trigger_calibration_store(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf, size_t count)
+/* Lets AynParts offer the trigger calibration */
+static ssize_t triggers_type_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "analog");
+}
+static DEVICE_ATTR_RO(triggers_type);
+
+/* Press of a digital trigger, 0..255 */
+static ssize_t digital_trigger_threshold_store(struct device *dev,
+					       struct device_attribute *attr,
+					       const char *buf, size_t count)
 {
 	struct odin_gamepad *odin = dev_get_drvdata(dev);
-	int v[4], i;
+	int v;
 
-	if (sscanf(buf, "%d:%d:%d:%d", &v[0], &v[1], &v[2], &v[3]) != 4)
+	if (kstrtoint(buf, 10, &v) || v < 0 || v > ODIN_TRIG_THRESHOLD_MAX)
 		return -EINVAL;
 
 	mutex_lock(&odin->lock);
-	for (i = 0; i < 2; i++) {
-		struct odin_trigger *t = &odin->trig[i];
-
-		if (v[i * 2] > v[i * 2 + 1] && v[i * 2 + 1] >= 0) {
-			odin_rest_set(&t->rest, v[i * 2]);
-			t->full = v[i * 2 + 1];
-			t->calibrated = true;
-		} else {
-			odin_reset_trigger(t);
-		}
-	}
+	odin->trig_threshold = v;
 	mutex_unlock(&odin->lock);
 	return count;
 }
 
-static ssize_t trigger_calibration_show(struct device *dev,
-					struct device_attribute *attr, char *buf)
+static ssize_t digital_trigger_threshold_show(struct device *dev,
+					      struct device_attribute *attr,
+					      char *buf)
 {
 	struct odin_gamepad *odin = dev_get_drvdata(dev);
 
-	return scnprintf(buf, PAGE_SIZE, "%d:%d:%d:%d", odin->trig[0].rest.value,
-			 odin->trig[0].full, odin->trig[1].rest.value,
-			 odin->trig[1].full);
+	return scnprintf(buf, PAGE_SIZE, "%d", odin->trig_threshold);
 }
-static DEVICE_ATTR_RW(trigger_calibration);
+static DEVICE_ATTR_RW(digital_trigger_threshold);
 
 /* deadzone_pct:outer_pct */
 static ssize_t stick_tuning_store(struct device *dev,
@@ -1084,6 +1135,18 @@ static const struct {
 	{ "up",     BTN_DPAD_UP },
 	{ "left",   BTN_DPAD_LEFT },
 	{ "right",  BTN_DPAD_RIGHT },
+	{ "c",      BTN_C },
+	{ "z",      BTN_Z },
+	{ "mode",   BTN_MODE },
+	{ "assist", KEY_ASSISTANT },
+	{ "app_switch", KEY_APPSELECT },
+	{ "dnd",    KEY_DO_NOT_DISTURB },
+	{ "brightness_down", KEY_BRIGHTNESSDOWN },
+	{ "brightness_up", KEY_BRIGHTNESSUP },
+	{ "volume_down", KEY_VOLUMEDOWN },
+	{ "volume_up", KEY_VOLUMEUP },
+	{ "screenshot", KEY_SYSRQ },
+	{ "power",  KEY_POWER },
 };
 
 static ssize_t odin_func_store(struct odin_gamepad *odin, u32 *code,
@@ -1203,7 +1266,8 @@ static struct attribute *odin_class_attrs[] = {
 	&dev_attr_raw.attr,
 	&dev_attr_stickdbg.attr,
 	&dev_attr_stats.attr,
-	&dev_attr_trigger_calibration.attr,
+	&dev_attr_triggers_type.attr,
+	&dev_attr_digital_trigger_threshold.attr,
 	&dev_attr_stick_tuning.attr,
 	&dev_attr_layout.attr,
 	&dev_attr_triggers.attr,
@@ -1277,7 +1341,7 @@ static void odin_init_calibration(struct odin_gamepad *odin)
 		-ODIN_RAW_IDENTITY, ODIN_RAW_IDENTITY, 0, 30,
 		-ODIN_RAW_IDENTITY, ODIN_RAW_IDENTITY, 0, 30,
 		-ODIN_RAW_IDENTITY, ODIN_RAW_IDENTITY, 0, 30,
-		0, ODIN_TRIG_RAW_MAX, 0, ODIN_TRIG_RAW_MAX,
+		0, ODIN_TRIG_RAW_IDENTITY, 0, ODIN_TRIG_RAW_IDENTITY,
 	};
 
 	memcpy(odin->calib, identity, sizeof(identity));
@@ -1311,6 +1375,10 @@ static int odin_gamepad_probe(struct platform_device *pdev)
 	odin_parse_dt(odin);
 	odin_init_calibration(odin);
 	odin->trigger_mode = ODIN_TRIG_ANALOG;
+	odin->trig_threshold = ODIN_TRIG_THRESHOLD;
+	/* Defaults of AynParts */
+	odin->m0_code = BTN_C;
+	odin->m1_code = BTN_Z;
 
 	ret = odin_input_register(odin);
 	if (ret)
